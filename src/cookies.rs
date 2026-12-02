@@ -392,11 +392,41 @@ fn is_cookie_octet(byte: u8) -> bool {
 }
 
 fn valid_cookie_value(value: &str) -> bool {
+    // Browser exports (notably Meta's rur) retain backslash escapes inside
+    // quoted values. Preserve them verbatim, but never accept header controls,
+    // separators, embedded quotes or an unterminated escape.
+    if let Some(contents) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut escaped = false;
+        for byte in contents.bytes() {
+            if byte == b'\\' && !escaped {
+                escaped = true;
+                continue;
+            }
+            if !is_cookie_octet(byte) {
+                return false;
+            }
+            escaped = false;
+        }
+        return !escaped;
+    }
     let contents = value
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
         .unwrap_or(value);
     contents.bytes().all(is_cookie_octet)
+}
+
+#[test]
+fn exported_quoted_cookie_preserves_escapes() {
+    let value = r#""region\054123\054456""#;
+    let jar = CookieJar::parse(&format!(".threads.com\tTRUE\t/\tTRUE\t0\trur\t{value}\n")).unwrap();
+    assert_eq!(
+        jar.header(&url::Url::parse("https://www.threads.com/").unwrap())
+            .as_deref(),
+        Some(format!("rur={value}").as_str())
+    );
+    assert!(!valid_cookie_value("\"x\r\ny\""));
+    assert!(!valid_cookie_value("\"x;y\""));
 }
 
 #[cfg(test)]
