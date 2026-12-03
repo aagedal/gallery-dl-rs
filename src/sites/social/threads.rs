@@ -298,9 +298,15 @@ fn items(media: &Value) -> Vec<Item> {
         .and_then(Value::as_str)
         .map(str::to_owned);
     let timestamp = media.get("taken_at").and_then(Value::as_i64);
-    let children: Vec<&Value> = match media.get("carousel_media").and_then(Value::as_array) {
+    // Inline attachments have their own media object, but belong to the
+    // requested outer post. Do not traverse arbitrary quoted/recommended posts.
+    let attachment = media
+        .pointer("/text_post_app_info/linked_inline_media")
+        .filter(|value| value.is_object())
+        .unwrap_or(media);
+    let children: Vec<&Value> = match attachment.get("carousel_media").and_then(Value::as_array) {
         Some(list) if !list.is_empty() => list.iter().collect(),
-        _ => vec![media],
+        _ => vec![attachment],
     };
     let mut items = Vec::new();
     for child in children {
@@ -441,6 +447,19 @@ mod tests {
                     {"url": "https://cdn.example/l.webp", "width": 9, "height": 9}]}},
                 {"pk": "2", "video_versions": [{"url": "https://cdn.example/v.mp4", "width": 5, "height": 5}],
                  "image_versions2": {"candidates": [{"url": "https://cdn.example/poster.jpg"}]}}]}}})
+    }
+
+    #[test]
+    fn linked_inline_carousel_is_extracted_with_outer_post_identity() {
+        let mut outer = json!({"pk": "99", "code": "OUTER", "user": {"username": "owner"},
+            "text_post_app_info": {"linked_inline_media": carousel()["data"]["media"].clone()}});
+        let files = items(&outer);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].url.as_str(), "https://cdn.example/v.mp4");
+        assert_eq!(files[0].keywords["post_id"], "99");
+        assert_eq!(files[0].keywords["shortcode"], "OUTER");
+        outer["text_post_app_info"]["linked_inline_media"] = Value::Null;
+        assert!(items(&outer).is_empty());
     }
 
     #[tokio::test]

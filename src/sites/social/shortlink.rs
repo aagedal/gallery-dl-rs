@@ -36,6 +36,8 @@ pub(super) static COOKIE_DOMAINS: &[&str] = &[
     "kuaishou.com",
     "xiaohongshu.com",
     "douyin.com",
+    "threads.com",
+    "threads.net",
 ];
 
 fn short(url: &Url) -> Option<&'static str> {
@@ -44,6 +46,18 @@ fn short(url: &Url) -> Option<&'static str> {
     }
     let host = url.host_str()?;
     let path = url.path().trim_matches('/');
+    if matches!(
+        host,
+        "threads.com" | "www.threads.com" | "threads.net" | "www.threads.net"
+    ) {
+        let token = path.strip_prefix("share/")?;
+        return (!token.is_empty()
+            && token.len() <= 200
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        .then_some("threads.com");
+    }
     let (_, domain) = HOSTS.iter().find(|(short, _)| *short == host)?;
     (!path.is_empty() && path.len() <= 200).then_some(*domain)
 }
@@ -54,8 +68,15 @@ fn extract(http: &Http, url: Url) -> Events<'_> {
     };
     crate::sites::once(async move {
         let request = http.api(url.as_str())?;
+        // Threads serves an app shell to the desktop Chrome profile rather
+        // than a Location header. A generic agent resolves the share token.
+        let headers = if domain == "threads.com" {
+            vec![("User-Agent", "Mozilla/5.0")]
+        } else {
+            http.browser_headers(&[])
+        };
         let target = http
-            .location(&request, &http.browser_headers(&[]))
+            .location(&request, &headers)
             .await?
             .map(canonical)
             .filter(|target| {
@@ -154,5 +175,58 @@ mod tests {
         );
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("GET /a/AbC "));
+    }
+
+    #[tokio::test]
+    async fn threads_share_queues_post_and_rejects_offsite_redirect() {
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: https://www.threads.com/@someone/post/BA\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let away = b"HTTP/1.1 302 Found\r\nLocation: https://evil.test/@someone/post/BA\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (root, server) = crate::sites::testing::serve(vec![redirect, away]);
+        let http = crate::sites::testing::http("shortlink", root);
+        let url = Url::parse("https://www.threads.com/share/BAjPOSJ5kU").unwrap();
+        let mut events = extract(&http, url.clone());
+        let first = futures_util::StreamExt::next(&mut events)
+            .await
+            .unwrap()
+            .unwrap();
+        let crate::event::ExtractionEvent::BeginChild(scope) = first else {
+            panic!("expected child");
+        };
+        scope.control.cancel();
+        drop(events);
+        let events: Vec<_> = futures_util::StreamExt::collect(extract(&http, url)).await;
+        assert!(
+            events[0]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("did not redirect to its site")
+        );
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /share/BAjPOSJ5kU "));
+        assert!(requests[0].to_ascii_lowercase().contains("user-agent: mozilla/5.0\r\n"));
+    }
+
+    #[test]
+    fn threads_share_matches_only_bounded_tokens() {
+        for host in [
+            "threads.com",
+            "www.threads.com",
+            "threads.net",
+            "www.threads.net",
+        ] {
+            assert_eq!(
+                short(&Url::parse(&format!("https://{host}/share/Ab_12-?x=1")).unwrap()),
+                Some("threads.com")
+            );
+        }
+        for url in [
+            "https://threads.com/share/",
+            "https://threads.com/share/a/b",
+            "https://threads.com/@someone/post/BA",
+            "https://threads.com.evil.test/share/a",
+        ] {
+            assert_eq!(short(&Url::parse(url).unwrap()), None);
+        }
     }
 }
