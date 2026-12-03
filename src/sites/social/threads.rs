@@ -84,32 +84,52 @@ fn extract(http: &Http, url: Url) -> Events<'_> {
         let pk = shortcode_pk(&code)
             .expect("validated shortcode")
             .to_string();
-        let page = http.api(&format!("{ROOT}/@{user}/post/{code}"))?;
-        let html = http
-            .text_with(
-                &page,
-                &http.browser_headers(&[("Accept-Language", "en-US,en;q=0.5")]),
-            )
-            .await?;
-        let lsd = crate::sites::extr(&html, r#"["LSD",[],{"token":""#, "\"")
-            .filter(|t| !t.is_empty() && t.len() <= 128)
-            .ok_or_else(|| error("Threads post page has no session token"))?
-            .to_owned();
-        let known = Operation {
-            doc_id: KNOWN_DOC_ID.into(),
-            provided: KNOWN_PROVIDED.iter().map(|s| (*s).to_owned()).collect(),
-        };
-        let referer = page.to_string();
-        let media = match query(http, &known, &pk, &lsd, &referer).await? {
-            Some(media) => media,
-            None => {
-                let current = discover(http, &html).await?;
-                if current.doc_id == known.doc_id && current.provided == known.provided {
-                    return Err(error("Threads rejected its post query"));
+        let endpoint = http.api(&format!("{ROOT}/api/v1/media/{pk}/info/"))?;
+        let media = if http.cookie(&endpoint, "sessionid").is_some() {
+            // The logged-out GraphQL query can omit reply-only media and does
+            // not accept authenticated sessions. The media endpoint supports
+            // both ordinary posts and replies with the user's session cookies.
+            let csrf = http.cookie(&endpoint, "csrftoken").unwrap_or_default();
+            let headers =
+                http.browser_headers(&[("X-IG-App-ID", APP_ID), ("X-CSRFToken", csrf.as_str())]);
+            let response = http.json_with(&endpoint, &headers).await?;
+            if response.get("message").and_then(Value::as_str) == Some("login_required") {
+                return Err(error("Threads authentication required"));
+            }
+            response
+                .get("items")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .cloned()
+                .ok_or_else(|| error("Threads post not found or not public"))?
+        } else {
+            let page = http.api(&format!("{ROOT}/@{user}/post/{code}"))?;
+            let html = http
+                .text_with(
+                    &page,
+                    &http.browser_headers(&[("Accept-Language", "en-US,en;q=0.5")]),
+                )
+                .await?;
+            let lsd = crate::sites::extr(&html, r#"["LSD",[],{"token":""#, "\"")
+                .filter(|t| !t.is_empty() && t.len() <= 128)
+                .ok_or_else(|| error("Threads post page has no session token"))?
+                .to_owned();
+            let known = Operation {
+                doc_id: KNOWN_DOC_ID.into(),
+                provided: KNOWN_PROVIDED.iter().map(|s| (*s).to_owned()).collect(),
+            };
+            let referer = page.to_string();
+            match query(http, &known, &pk, &lsd, &referer).await? {
+                Some(media) => media,
+                None => {
+                    let current = discover(http, &html).await?;
+                    if current.doc_id == known.doc_id && current.provided == known.provided {
+                        return Err(error("Threads rejected its post query"));
+                    }
+                    query(http, &current, &pk, &lsd, &referer)
+                        .await?
+                        .ok_or_else(|| error("Threads rejected its post query"))?
                 }
-                query(http, &current, &pk, &lsd, &referer)
-                    .await?
-                    .ok_or_else(|| error("Threads rejected its post query"))?
             }
         };
         if media.get("code").and_then(Value::as_str) != Some(code.as_str()) {
@@ -441,6 +461,48 @@ mod tests {
                     {"url": "https://cdn.example/l.webp", "width": 9, "height": 9}]}},
                 {"pk": "2", "video_versions": [{"url": "https://cdn.example/v.mp4", "width": 5, "height": 5}],
                  "image_versions2": {"candidates": [{"url": "https://cdn.example/poster.jpg"}]}}]}}})
+    }
+
+    #[tokio::test]
+    async fn authenticated_reply_uses_media_info() {
+        let fixture = carousel()["data"]["media"].clone();
+        let (root, server) = serve(vec![reply(json!({"items": [fixture], "status": "ok"}))]);
+        let http = http("threads", root);
+        let endpoint = http.api(&format!("{ROOT}/api/v1/media/64/info/")).unwrap();
+        http.set_cookie(&endpoint, "sessionid=fixture; Path=/");
+        let files = media(extract(
+            &http,
+            Url::parse("https://www.threads.com/@zuck/post/BA").unwrap(),
+        ))
+        .await;
+        assert_eq!(files.len(), 2);
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /api/v1/media/64/info/ "));
+        assert!(requests[0].to_ascii_lowercase().contains("x-ig-app-id:"));
+    }
+
+    #[tokio::test]
+    async fn authenticated_media_must_match_requested_shortcode() {
+        let (root, server) = serve(vec![reply(
+            json!({"items": [{"code": "OTHER", "video_versions": [{"url": "https://cdn.example/wrong.mp4"}]}]}),
+        )]);
+        let http = http("threads", root);
+        let endpoint = http.api(&format!("{ROOT}/api/v1/media/64/info/")).unwrap();
+        http.set_cookie(&endpoint, "sessionid=fixture; Path=/");
+        let events: Vec<_> = extract(
+            &http,
+            Url::parse("https://www.threads.com/@zuck/post/BA").unwrap(),
+        )
+        .collect()
+        .await;
+        assert!(
+            events[0]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("not found or not public")
+        );
+        server.join().unwrap();
     }
 
     #[tokio::test]
