@@ -68,15 +68,8 @@ fn extract(http: &Http, url: Url) -> Events<'_> {
     };
     crate::sites::once(async move {
         let request = http.api(url.as_str())?;
-        // Threads serves an app shell to the desktop Chrome profile rather
-        // than a Location header. A generic agent resolves the share token.
-        let headers = if domain == "threads.com" {
-            vec![("User-Agent", "Mozilla/5.0")]
-        } else {
-            http.browser_headers(&[])
-        };
         let target = http
-            .location(&request, &headers)
+            .location(&request, &http.browser_headers(&[]))
             .await?
             .map(canonical)
             .filter(|target| {
@@ -204,7 +197,6 @@ mod tests {
         );
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("GET /share/BAjPOSJ5kU "));
-        assert!(requests[0].to_ascii_lowercase().contains("user-agent: mozilla/5.0\r\n"));
     }
 
     #[test]
